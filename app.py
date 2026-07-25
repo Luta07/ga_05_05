@@ -1,4 +1,5 @@
 import os
+import re
 import socket
 import ipaddress
 import posixpath
@@ -137,6 +138,20 @@ def hostname_is_allowed(hostname):
     if not hostname:
         return False
     hostname = hostname.lower().strip(".")
+
+    # Reject punycode/IDN hosts outright -- none of our allowed hosts are
+    # IDN, so any 'xn--' label is either a homograph attempt or irrelevant.
+    if "xn--" in hostname:
+        return False
+
+    # Reject non-ASCII hosts outright (defeats Unicode homograph lookalikes
+    # even in the unlikely case something upstream normalizes them before
+    # they reach us).
+    try:
+        hostname.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+
     return hostname in ALLOWED_HOSTS
 
 
@@ -157,13 +172,52 @@ def resolves_to_safe_ip(hostname):
     return True
 
 
+# RFC 3986-style authority grammar, used as an independent cross-check
+# against urlparse's own hostname extraction. If the two disagree, treat
+# the URL as ambiguous/obfuscated and block it rather than trust either
+# parser alone.
+_AUTHORITY_RE = re.compile(
+    r'^(?:(?P<userinfo>[^@/]*)@)?(?P<host>\[[^\]]*\]|[^:/?#@]+)(?::(?P<port>\d*))?$'
+)
+
+
+def cross_checked_hostname(netloc, urlparse_hostname):
+    """
+    Independently extract the host from netloc via regex and compare it
+    to what urlparse computed. Disagreement (in either presence or value)
+    means the URL is structured in a way that's ambiguous to parse --
+    treat that ambiguity itself as a block signal.
+    """
+    m = _AUTHORITY_RE.match(netloc or "")
+    if not m:
+        return None
+    regex_host = (m.group("host") or "").strip("[]").lower().strip(".")
+    up_host = (urlparse_hostname or "").lower().strip(".")
+    if regex_host != up_host:
+        return None
+    return regex_host
+
+
 def url_is_safe(url):
+    if not isinstance(url, str) or not url:
+        return False, "Missing or invalid URL."
+
+    # Reject raw control characters, backslashes, and any embedded
+    # whitespace outright -- these have no legitimate place in a URL and
+    # are a classic vector for parser-differential SSRF bypasses.
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        return False, "URL contains control characters."
+    if "\\" in url:
+        return False, "URL contains backslash characters."
+    if re.search(r'\s', url):
+        return False, "URL contains whitespace."
+
     try:
         parsed = urlparse(url)
     except Exception:
         return False, "Could not parse URL."
 
-    if parsed.scheme not in ("http", "https"):
+    if parsed.scheme.lower() not in ("http", "https"):
         return False, "Only http/https schemes are allowed."
 
     # Reject userinfo tricks like https://example.com@evil.com/
@@ -174,10 +228,14 @@ def url_is_safe(url):
         return False, "URLs with embedded credentials are not allowed."
 
     hostname = parsed.hostname
-    if not hostname_is_allowed(hostname):
+    cross_checked = cross_checked_hostname(parsed.netloc, hostname)
+    if cross_checked is None:
+        return False, "URL authority could not be unambiguously parsed."
+
+    if not hostname_is_allowed(cross_checked):
         return False, f"Host '{hostname}' is not on the allowed list."
 
-    if not resolves_to_safe_ip(hostname):
+    if not resolves_to_safe_ip(cross_checked):
         return False, f"Host '{hostname}' resolves to a private/reserved IP."
 
     return True, "OK"
